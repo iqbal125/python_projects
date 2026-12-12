@@ -1,12 +1,58 @@
-Absolutely — here are **20 genuinely useful FastAPI snippets** that are great for **interviews, backend design rounds, and real services**, plus a section on **making third-party HTTP requests** cleanly.
+# FastAPI — Interview Reference
 
-I’m keeping these **copy-pasteable** and close to production style.
+Copy-pasteable, production-style snippets (FastAPI 0.110+, Pydantic v2, httpx).
+Ordered from "must know" to "nice to have". Code uses the modern `Annotated` style.
+
+**Contents**
+1. [Mental model: `async def` vs `def`](#1-mental-model-async-def-vs-def)
+2. [App layout + routers](#2-app-layout--routers)
+3. [Request / response models](#3-request--response-models)
+4. [Path, query, header, body params](#4-path-query-header-body-params)
+5. [Dependency injection](#5-dependency-injection)
+6. [Settings](#6-settings)
+7. [Errors](#7-errors)
+8. [Middleware + CORS](#8-middleware--cors)
+9. [Auth](#9-auth)
+10. [Database session](#10-database-session)
+11. [Lifespan + shared clients](#11-lifespan--shared-clients)
+12. [Background tasks, uploads, streaming](#12-background-tasks-uploads-streaming)
+13. [Pagination](#13-pagination)
+14. [Rate limiting](#14-rate-limiting)
+15. [Calling third-party APIs](#15-calling-third-party-apis)
+16. [Testing](#16-testing)
+17. [Putting it together](#17-putting-it-together)
+18. [Talking points + cheat sheet](#18-talking-points--cheat-sheet)
 
 ---
 
-# 1. APIRouter for modular APIs
+## 1. Mental model: `async def` vs `def`
+
+| Handler            | Runs on                | Use when                                                        |
+| ------------------ | ---------------------- | --------------------------------------------------------------- |
+| `async def`        | the event loop         | everything you call is awaitable (`httpx.AsyncClient`, asyncpg) |
+| `def`              | a threadpool           | you call blocking code (`requests`, sync SQLAlchemy, file I/O)  |
+
+**The one rule:** never call blocking I/O inside `async def` — it freezes every request
+on that worker. If you must, use `await run_in_threadpool(fn, ...)` (from `fastapi.concurrency`)
+or make the route a plain `def`. Dependencies follow the same rule.
+
+---
+
+## 2. App layout + routers
+
+```
+app/
+  main.py            # create app, include routers, lifespan, middleware
+  config.py          # Settings
+  dependencies.py    # shared Depends (db, auth, clients)
+  routers/users.py   # HTTP layer only
+  services/users.py  # business logic
+  schemas/users.py   # Pydantic models
+  models/users.py    # ORM models
+```
 
 ```python
+# app/routers/users.py
 from fastapi import APIRouter
 
 router = APIRouter(prefix="/users", tags=["users"])
@@ -17,893 +63,668 @@ async def list_users():
 ```
 
 ```python
+# app/main.py
 from fastapi import FastAPI
-from app.routers.users import router as users_router
+from app.routers import users
 
-app = FastAPI()
-app.include_router(users_router)
+app = FastAPI(title="My API")
+app.include_router(users.router)
+# app.include_router(users.router, prefix="/v1")   # versioning
 ```
+
+Keep routers thin: parse input → call a service → return a schema.
 
 ---
 
-# 2. Pydantic request + response models
+## 3. Request / response models
 
 ```python
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, ConfigDict, EmailStr, Field   # EmailStr needs `pip install email-validator`
 
 class UserCreate(BaseModel):
-    name: str
+    name: str = Field(min_length=1, max_length=50)
     email: EmailStr
 
 class UserOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)   # allow returning ORM objects
     id: int
     name: str
     email: EmailStr
 ```
 
 ```python
-from fastapi import FastAPI
+from fastapi import status
 
-app = FastAPI()
-
-@app.post("/users", response_model=UserOut)
-async def create_user(payload: UserCreate):
-    return {
-        "id": 123,
-        "name": payload.name,
-        "email": payload.email,
-    }
+@app.post("/users", response_model=UserOut, status_code=status.HTTP_201_CREATED)
+async def create_user(payload: UserCreate) -> UserOut:
+    return UserOut(id=123, **payload.model_dump())
 ```
+
+- `response_model` filters the output: fields not in `UserOut` (e.g. `password_hash`) never leak.
+- Pydantic v2 names: `model_dump()`, `model_validate()`, `model_config` (not `.dict()` / `orm_mode`).
+- Partial updates: `payload.model_dump(exclude_unset=True)` for PATCH.
 
 ---
 
-# 3. Dependency injection for shared services
-
-```python
-from fastapi import Depends, FastAPI
-
-app = FastAPI()
-
-class Settings:
-    app_name = "My API"
-
-def get_settings() -> Settings:
-    return Settings()
-
-@app.get("/info")
-async def get_info(settings: Settings = Depends(get_settings)):
-    return {"app_name": settings.app_name}
-```
-
----
-
-# 4. Query params with validation
-
-```python
-from typing import Annotated
-from fastapi import FastAPI, Query
-
-app = FastAPI()
-
-@app.get("/items")
-async def list_items(
-    page: Annotated[int, Query(ge=1)] = 1,
-    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
-):
-    return {"page": page, "page_size": page_size}
-```
-
----
-
-# 5. Path params with enums
+## 4. Path, query, header, body params
 
 ```python
 from enum import Enum
-from fastapi import FastAPI
+from typing import Annotated
+from fastapi import Body, Header, Path, Query
 
-app = FastAPI()
-
-class Environment(str, Enum):
+class Env(str, Enum):
     dev = "dev"
     prod = "prod"
 
-@app.get("/config/{env}")
-async def get_config(env: Environment):
-    return {"environment": env}
+@app.get("/config/{env}/items/{item_id}")
+async def get_item(
+    env: Env,                                                  # path, validated against enum
+    item_id: Annotated[int, Path(ge=1)],                       # path with validation
+    q: Annotated[str | None, Query(max_length=50)] = None,     # optional query
+    tags: Annotated[list[str], Query()] = [],                  # ?tags=a&tags=b
+    user_agent: Annotated[str | None, Header()] = None,        # header User-Agent
+):
+    return {"env": env, "item_id": item_id, "q": q, "tags": tags, "ua": user_agent}
+```
+
+How FastAPI decides where a param comes from:
+- name appears in the path → **path**
+- Pydantic model → **body**
+- simple type (`int`, `str`, ...) → **query**
+- `Header()`, `Cookie()`, `Body()`, `Form()`, `File()` → explicit
+
+Invalid input automatically returns **422** with field-level errors.
+
+---
+
+## 5. Dependency injection
+
+```python
+from typing import Annotated
+from fastapi import Depends
+
+# plain function dependency
+def get_pagination(offset: int = 0, limit: int = 20) -> dict:
+    return {"offset": offset, "limit": min(limit, 100)}
+
+# reusable type alias = less boilerplate in every route
+Pagination = Annotated[dict, Depends(get_pagination)]
+
+@app.get("/items")
+async def list_items(page: Pagination):
+    return page
+```
+
+```python
+# yield dependency = setup/teardown per request (DB sessions, locks, spans)
+async def get_resource():
+    resource = await open_resource()
+    try:
+        yield resource
+    finally:
+        await resource.close()
+```
+
+```python
+# dependencies can depend on dependencies; results are cached per request
+def get_current_user(token: Annotated[str, Depends(oauth2_scheme)]) -> User: ...
+def require_admin(user: Annotated[User, Depends(get_current_user)]) -> User:
+    if not user.is_admin:
+        raise HTTPException(status_code=403, detail="Admins only")
+    return user
+
+# apply to a whole router without using the value
+admin_router = APIRouter(prefix="/admin", dependencies=[Depends(require_admin)])
+```
+
+Why DI matters in interviews: swappable in tests (`app.dependency_overrides`), keeps routes
+free of construction logic, and gives per-request lifecycle for resources.
+
+---
+
+## 6. Settings
+
+```python
+# pip install pydantic-settings
+from functools import lru_cache
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env")
+    app_name: str = "My API"
+    database_url: str = "sqlite:///./app.db"
+    billing_api_url: str
+    billing_api_key: str          # read from env BILLING_API_KEY — never hardcode secrets
+
+@lru_cache                        # build once, reuse everywhere
+def get_settings() -> Settings:
+    return Settings()
+
+SettingsDep = Annotated[Settings, Depends(get_settings)]
 ```
 
 ---
 
-# 6. Centralized error handling with HTTPException
+## 7. Errors
 
 ```python
-from fastapi import FastAPI, HTTPException
-
-app = FastAPI()
-
-FAKE_DB = {1: {"id": 1, "name": "Alice"}}
+from fastapi import HTTPException, Request
+from fastapi.responses import JSONResponse
 
 @app.get("/users/{user_id}")
 async def get_user(user_id: int):
     user = FAKE_DB.get(user_id)
-    if not user:
+    if user is None:
         raise HTTPException(status_code=404, detail="User not found")
+    return user
+```
+
+```python
+# domain exception → one central mapping to HTTP (keeps services HTTP-agnostic)
+class UpstreamError(Exception):
+    def __init__(self, service: str, message: str, status_code: int = 502):
+        self.service, self.message, self.status_code = service, message, status_code
+
+@app.exception_handler(UpstreamError)
+async def upstream_error_handler(request: Request, exc: UpstreamError):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": "upstream_error", "service": exc.service, "message": exc.message},
+    )
+```
+
+Status codes to know: 200 OK, 201 Created, 204 No Content, 400 Bad Request,
+401 Unauthenticated, 403 Forbidden, 404 Not Found, 409 Conflict, 422 Validation,
+429 Too Many Requests, 500 Internal, 502 Bad Gateway (upstream failed), 503 Unavailable,
+504 Gateway Timeout (upstream timed out).
+
+---
+
+## 8. Middleware + CORS
+
+```python
+import logging
+import time
+import uuid
+from fastapi import Request
+
+logger = logging.getLogger("api")
+
+@app.middleware("http")
+async def request_context(request: Request, call_next):
+    request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
+    start = time.perf_counter()
+    response = await call_next(request)
+    duration_ms = (time.perf_counter() - start) * 1000
+    response.headers["X-Request-ID"] = request_id
+    response.headers["X-Process-Time-ms"] = f"{duration_ms:.1f}"
+    logger.info("%s %s %s %.1fms id=%s", request.method, request.url.path,
+                response.status_code, duration_ms, request_id)
+    return response
+```
+
+```python
+from fastapi.middleware.cors import CORSMiddleware
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["https://app.example.com"],   # avoid "*" together with credentials
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+```
+
+⚠️ Inside `@app.middleware`, **return** a response — don't `raise HTTPException`.
+Exception handlers don't catch exceptions raised in middleware, so the client gets a 500.
+
+---
+
+## 9. Auth
+
+```python
+# API key header
+import secrets
+from fastapi import Header, HTTPException, status
+
+async def verify_api_key(
+    settings: SettingsDep,                               # add `api_key: str` to Settings
+    x_api_key: Annotated[str | None, Header()] = None,   # header "X-API-Key"
+) -> None:
+    # compare_digest = constant-time comparison (avoids timing attacks)
+    if not x_api_key or not secrets.compare_digest(x_api_key, settings.api_key):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key")
+
+@app.get("/protected", dependencies=[Depends(verify_api_key)])
+async def protected():
+    return {"message": "Authorized"}
+```
+
+```python
+# Bearer token (JWT) → current user
+from fastapi.security import OAuth2PasswordBearer
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")   # also adds "Authorize" in /docs
+
+async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)]) -> User:
+    payload = decode_and_verify_jwt(token)   # e.g. PyJWT: jwt.decode(token, key, algorithms=["HS256"])
+    if payload is None:
+        raise HTTPException(
+            status_code=401, detail="Invalid token", headers={"WWW-Authenticate": "Bearer"}
+        )
+    return await load_user(payload["sub"])
+
+CurrentUser = Annotated[User, Depends(get_current_user)]
+
+@app.get("/me")
+async def me(user: CurrentUser):
     return user
 ```
 
 ---
 
-# 7. Custom exception + global handler
+## 10. Database session
+
+Sync SQLAlchemy 2.x: yield a session per request and use **`def`** routes (they run in the threadpool).
 
 ```python
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from collections.abc import Iterator
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.orm import Session, sessionmaker
 
-app = FastAPI()
+engine = create_engine("sqlite:///./app.db", connect_args={"check_same_thread": False})
+SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
-class ExternalServiceError(Exception):
-    def __init__(self, service: str, message: str):
-        self.service = service
-        self.message = message
+def get_db() -> Iterator[Session]:
+    with SessionLocal() as db:
+        yield db
 
-@app.exception_handler(ExternalServiceError)
-async def external_service_error_handler(request: Request, exc: ExternalServiceError):
-    return JSONResponse(
-        status_code=502,
-        content={
-            "error": "external_service_error",
-            "service": exc.service,
-            "message": exc.message,
-        },
-    )
+DbDep = Annotated[Session, Depends(get_db)]
 
-@app.get("/demo-error")
-async def demo_error():
-    raise ExternalServiceError("billing-api", "Timed out")
+@app.get("/health/db")
+def db_health(db: DbDep):                         # plain def: sync DB call
+    db.execute(text("SELECT 1"))                  # raw SQL needs text() in SQLAlchemy 2.x
+    return {"status": "ok"}
+
+@app.get("/users/{user_id}", response_model=UserOut)
+def read_user(user_id: int, db: DbDep):
+    user = db.get(UserModel, user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    return user                                   # from_attributes=True converts the ORM object
+```
+
+Async variant: `create_async_engine("postgresql+asyncpg://...")`, `async_sessionmaker`,
+`async with SessionLocal() as db: yield db`, then `await db.execute(select(...))` in `async def` routes.
+
+---
+
+## 11. Lifespan + shared clients
+
+Create expensive, reusable things **once** (HTTP clients, DB pools, Redis, ML models) and close them on shutdown.
+
+```python
+from contextlib import asynccontextmanager
+import httpx
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.http = httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=2.0))
+    yield                                   # app serves requests here
+    await app.state.http.aclose()
+
+app = FastAPI(lifespan=lifespan)            # replaces deprecated @app.on_event("startup")
+
+def get_http(request: Request) -> httpx.AsyncClient:
+    return request.app.state.http
+
+HttpDep = Annotated[httpx.AsyncClient, Depends(get_http)]
 ```
 
 ---
 
-# 8. Middleware for request timing
+## 12. Background tasks, uploads, streaming
 
 ```python
-import time
-from fastapi import FastAPI, Request
-
-app = FastAPI()
-
-@app.middleware("http")
-async def add_timing_header(request: Request, call_next):
-    start = time.perf_counter()
-    response = await call_next(request)
-    duration = time.perf_counter() - start
-    response.headers["X-Process-Time"] = f"{duration:.6f}"
-    return response
-```
-
----
-
-# 9. Simple request logging middleware
-
-```python
-import logging
-from fastapi import FastAPI, Request
-
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
-
-app = FastAPI()
-
-@app.middleware("http")
-async def log_requests(request: Request, call_next):
-    logger.info("Incoming request: %s %s", request.method, request.url.path)
-    response = await call_next(request)
-    logger.info("Response status: %s", response.status_code)
-    return response
-```
-
----
-
-# 10. BackgroundTasks for non-blocking side work
-
-```python
-from fastapi import BackgroundTasks, FastAPI
-
-app = FastAPI()
-
-def send_welcome_email(email: str) -> None:
-    print(f"Sending welcome email to {email}")
-
-@app.post("/signup")
-async def signup(email: str, background_tasks: BackgroundTasks):
-    background_tasks.add_task(send_welcome_email, email)
-    return {"message": "User created, email scheduled"}
-```
-
----
-
-# 11. File upload endpoint
-
-```python
-from fastapi import FastAPI, File, UploadFile
-
-app = FastAPI()
-
-@app.post("/upload")
-async def upload_file(file: UploadFile = File(...)):
-    content = await file.read()
-    return {
-        "filename": file.filename,
-        "content_type": file.content_type,
-        "size_bytes": len(content),
-    }
-```
-
----
-
-# 12. StreamingResponse for chunked output
-
-```python
-import asyncio
-from fastapi import FastAPI
+from fastapi import BackgroundTasks, File, UploadFile
 from fastapi.responses import StreamingResponse
 
-app = FastAPI()
+# Runs after the response is sent, in the same process.
+# For durable / retried / heavy work use a real queue (Celery, RQ, Arq, SQS).
+@app.post("/signup", status_code=201)
+async def signup(email: str, background_tasks: BackgroundTasks):
+    background_tasks.add_task(send_welcome_email, email)
+    return {"message": "User created"}
+
+@app.post("/upload")
+async def upload(file: Annotated[UploadFile, File()]):   # needs `pip install python-multipart`
+    size = 0
+    while chunk := await file.read(1024 * 1024):          # stream in chunks; don't read huge files at once
+        size += len(chunk)
+    return {"filename": file.filename, "content_type": file.content_type, "size": size}
 
 async def event_stream():
     for i in range(5):
-        yield f"chunk-{i}\n"
+        yield f"data: chunk-{i}\n\n"                       # server-sent events format
         await asyncio.sleep(0.2)
 
 @app.get("/stream")
 async def stream():
-    return StreamingResponse(event_stream(), media_type="text/plain")
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
 ```
 
 ---
 
-# 13. Pagination pattern
+## 13. Pagination
 
 ```python
-from typing import Annotated
-from fastapi import FastAPI, Query
+from pydantic import BaseModel
+from sqlalchemy import func, select
 
-app = FastAPI()
+class Page[T](BaseModel):          # Python 3.12 generic syntax; use Generic[T] on older versions
+    items: list[T]
+    offset: int
+    limit: int
+    total: int
 
-DATA = [{"id": i, "name": f"user-{i}"} for i in range(1, 501)]
-
-@app.get("/users")
-async def list_users(
+@app.get("/users", response_model=Page[UserOut])
+def list_users(
+    db: DbDep,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
 ):
-    return {
-        "items": DATA[offset : offset + limit],
-        "offset": offset,
-        "limit": limit,
-        "total": len(DATA),
-    }
+    total = db.scalar(select(func.count()).select_from(UserModel))
+    rows = db.scalars(select(UserModel).order_by(UserModel.id).offset(offset).limit(limit)).all()
+    return Page(items=rows, offset=offset, limit=limit, total=total)
 ```
+
+Offset pagination gets slow on deep pages and skips/duplicates rows when data changes.
+For large or live tables use **cursor (keyset) pagination**: `WHERE id > :last_id ORDER BY id LIMIT :n`.
 
 ---
 
-# 14. Header extraction
+## 14. Rate limiting
 
-```python
-from typing import Annotated
-from fastapi import FastAPI, Header
-
-app = FastAPI()
-
-@app.get("/whoami")
-async def whoami(user_agent: Annotated[str | None, Header()] = None):
-    return {"user_agent": user_agent}
-```
-
----
-
-# 15. API key auth via header
-
-```python
-from typing import Annotated
-from fastapi import FastAPI, Header, HTTPException, status, Depends
-
-app = FastAPI()
-
-EXPECTED_API_KEY = "super-secret"
-
-async def verify_api_key(x_api_key: Annotated[str | None, Header()] = None) -> str:
-    if x_api_key != EXPECTED_API_KEY:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid API key",
-        )
-    return x_api_key
-
-@app.get("/protected")
-async def protected_route(api_key: str = Depends(verify_api_key)):
-    return {"message": "Authorized"}
-```
-
----
-
-# 16. OAuth2 bearer token extraction
-
-```python
-from fastapi import FastAPI, Depends
-from fastapi.security import OAuth2PasswordBearer
-
-app = FastAPI()
-
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
-
-@app.get("/profile")
-async def profile(token: str = Depends(oauth2_scheme)):
-    return {"access_token": token}
-```
-
----
-
-# 17. SQLAlchemy session dependency pattern
-
-```python
-from collections.abc import Generator
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker, Session
-
-DATABASE_URL = "sqlite:///./app.db"
-
-engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
-SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
-
-def get_db() -> Generator[Session, None, None]:
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-```
-
-```python
-from fastapi import Depends, FastAPI
-from sqlalchemy.orm import Session
-
-app = FastAPI()
-
-@app.get("/health/db")
-async def db_healthcheck(db: Session = Depends(get_db)):
-    db.execute("SELECT 1")
-    return {"status": "ok"}
-```
-
----
-
-# 18. Lifespan startup/shutdown pattern
-
-```python
-from contextlib import asynccontextmanager
-from fastapi import FastAPI
-
-class FakeClient:
-    async def aclose(self):
-        print("closing client")
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    app.state.external_client = FakeClient()
-    print("startup complete")
-    yield
-    await app.state.external_client.aclose()
-
-app = FastAPI(lifespan=lifespan)
-
-@app.get("/health")
-async def health():
-    return {"status": "ok"}
-```
-
-This is the clean modern way to initialize shared clients like:
-
-* `httpx.AsyncClient`
-* Redis
-* database pools
-* vector DB clients
-
----
-
-# 19. Simple in-memory rate limiter
+Sliding-window log, in memory (single process only — use Redis or an API gateway in production):
 
 ```python
 import time
-from collections import defaultdict
-from fastapi import FastAPI, HTTPException, Request, status
+from collections import defaultdict, deque
+from fastapi.responses import JSONResponse
 
-app = FastAPI()
-
-REQUEST_LOG: dict[str, list[float]] = defaultdict(list)
-RATE_LIMIT = 5
-WINDOW_SECONDS = 60
+RATE_LIMIT, WINDOW_SECONDS = 5, 60
+hits: dict[str, deque[float]] = defaultdict(deque)
 
 @app.middleware("http")
 async def rate_limit(request: Request, call_next):
-    client_ip = request.client.host if request.client else "unknown"
-    now = time.time()
-
-    REQUEST_LOG[client_ip] = [
-        ts for ts in REQUEST_LOG[client_ip]
-        if now - ts < WINDOW_SECONDS
-    ]
-
-    if len(REQUEST_LOG[client_ip]) >= RATE_LIMIT:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Rate limit exceeded",
+    key = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    q = hits[key]
+    while q and now - q[0] >= WINDOW_SECONDS:     # drop timestamps outside the window
+        q.popleft()
+    if len(q) >= RATE_LIMIT:
+        retry_after = int(WINDOW_SECONDS - (now - q[0])) + 1
+        return JSONResponse(                      # return, don't raise, inside middleware
+            status_code=429,
+            content={"detail": "Rate limit exceeded"},
+            headers={"Retry-After": str(retry_after)},
         )
-
-    REQUEST_LOG[client_ip].append(now)
+    q.append(now)
     return await call_next(request)
 ```
 
-For production, you’d usually use Redis or an API gateway instead of in-memory state.
+Talking points: token bucket (allows bursts) vs fixed window (cheap, edge spikes) vs sliding
+window; key by API key/user rather than IP; Redis `INCR` + `EXPIRE` or a Lua script for atomicity.
 
 ---
 
-# 20. Basic response caching decorator pattern
+## 15. Calling third-party APIs
 
-```python
-import time
-from functools import wraps
-from fastapi import FastAPI
+This comes up a lot. What interviewers look for:
 
-app = FastAPI()
-CACHE: dict[str, tuple[float, dict]] = {}
+- use `httpx.AsyncClient` (not blocking `requests`) in async code
+- **reuse one client** (connection pooling): create it in lifespan (§11)
+- always set **timeouts**
+- map upstream failures to **502 / 504**, never leak raw upstream errors
+- retry only **idempotent** calls, with backoff + jitter
+- run independent calls **in parallel**
+- hide the transport behind a **service class**
 
-def cache_response(ttl_seconds: int):
-    def decorator(fn):
-        @wraps(fn)
-        async def wrapper(*args, **kwargs):
-            key = f"{fn.__name__}:{args}:{kwargs}"
-            now = time.time()
-
-            if key in CACHE:
-                expires_at, value = CACHE[key]
-                if now < expires_at:
-                    return value
-
-            value = await fn(*args, **kwargs)
-            CACHE[key] = (now + ttl_seconds, value)
-            return value
-        return wrapper
-    return decorator
-
-@app.get("/expensive")
-@cache_response(ttl_seconds=30)
-async def expensive_call():
-    return {"data": "cached-result"}
-```
-
----
-
-# Third-party requests in FastAPI
-
-This is a big one in interviews.
-
-Senior interviewers often want to see that you know:
-
-* how to call another service
-* how to set timeouts
-* how to reuse clients
-* how to handle retries/errors
-* how to avoid blocking the event loop
-
-## 21. Simple third-party GET with `httpx`
-
-```python
-import httpx
-from fastapi import FastAPI
-
-app = FastAPI()
-
-@app.get("/posts/{post_id}")
-async def get_post(post_id: int):
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        response = await client.get(f"https://jsonplaceholder.typicode.com/posts/{post_id}")
-        response.raise_for_status()
-        return response.json()
-```
-
-This works, but creating a new client per request is not ideal for high traffic.
-
----
-
-## 22. Reusable shared `httpx.AsyncClient`
-
-```python
-import httpx
-from contextlib import asynccontextmanager
-from fastapi import FastAPI
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    app.state.http_client = httpx.AsyncClient(
-        timeout=httpx.Timeout(5.0, connect=2.0),
-    )
-    yield
-    await app.state.http_client.aclose()
-
-app = FastAPI(lifespan=lifespan)
-
-@app.get("/todos/{todo_id}")
-async def get_todo(todo_id: int):
-    response = await app.state.http_client.get(
-        f"https://jsonplaceholder.typicode.com/todos/{todo_id}"
-    )
-    response.raise_for_status()
-    return response.json()
-```
-
-This is much better for production.
-
----
-
-## 23. Third-party POST request
-
-```python
-import httpx
-from fastapi import FastAPI, HTTPException
-
-app = FastAPI()
-
-@app.post("/proxy-login")
-async def proxy_login(username: str, password: str):
-    payload = {"username": username, "password": password}
-
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        try:
-            response = await client.post(
-                "https://example.com/api/login",
-                json=payload,
-            )
-            response.raise_for_status()
-            return response.json()
-        except httpx.HTTPStatusError as exc:
-            raise HTTPException(
-                status_code=exc.response.status_code,
-                detail=f"Upstream returned error: {exc.response.text}",
-            )
-```
-
----
-
-## 24. Add headers/auth to external requests
-
-```python
-import httpx
-from fastapi import FastAPI
-
-app = FastAPI()
-
-API_TOKEN = "my-token"
-
-@app.get("/external-profile")
-async def external_profile():
-    headers = {
-        "Authorization": f"Bearer {API_TOKEN}",
-        "Accept": "application/json",
-    }
-
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        response = await client.get("https://example.com/api/me", headers=headers)
-        response.raise_for_status()
-        return response.json()
-```
-
----
-
-## 25. Dependency-injected external client
-
-```python
-import httpx
-from fastapi import Depends, FastAPI, Request
-
-app = FastAPI()
-
-def get_http_client(request: Request) -> httpx.AsyncClient:
-    return request.app.state.http_client
-
-@app.get("/weather")
-async def weather(client: httpx.AsyncClient = Depends(get_http_client)):
-    response = await client.get("https://example.com/weather")
-    response.raise_for_status()
-    return response.json()
-```
-
-This pattern is nicer for testing and cleaner architecture.
-
----
-
-## 26. Graceful timeout handling
-
-```python
-import httpx
-from fastapi import FastAPI, HTTPException
-
-app = FastAPI()
-
-@app.get("/slow-upstream")
-async def slow_upstream():
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(3.0, connect=1.0)) as client:
-            response = await client.get("https://example.com/slow")
-            response.raise_for_status()
-            return response.json()
-    except httpx.TimeoutException:
-        raise HTTPException(status_code=504, detail="Upstream service timed out")
-```
-
----
-
-## 27. Map upstream failures to 502
-
-```python
-import httpx
-from fastapi import FastAPI, HTTPException
-
-app = FastAPI()
-
-@app.get("/billing-summary")
-async def billing_summary():
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            response = await client.get("https://example.com/billing/summary")
-            response.raise_for_status()
-            return response.json()
-    except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail={
-                "error": "upstream_http_error",
-                "upstream_status": exc.response.status_code,
-            },
-        )
-    except httpx.RequestError:
-        raise HTTPException(
-            status_code=502,
-            detail="Could not reach upstream billing service",
-        )
-```
-
----
-
-## 28. Retry wrapper for flaky upstreams
+### Service class (the pattern to reach for)
 
 ```python
 import asyncio
-import httpx
-from fastapi import FastAPI, HTTPException
-
-app = FastAPI()
-
-async def get_with_retries(
-    client: httpx.AsyncClient,
-    url: str,
-    retries: int = 3,
-    delay_seconds: float = 0.5,
-) -> dict:
-    last_error = None
-
-    for attempt in range(retries):
-        try:
-            response = await client.get(url)
-            response.raise_for_status()
-            return response.json()
-        except (httpx.RequestError, httpx.HTTPStatusError) as exc:
-            last_error = exc
-            if attempt < retries - 1:
-                await asyncio.sleep(delay_seconds)
-
-    raise HTTPException(status_code=502, detail=f"Upstream failed after retries: {last_error}")
-
-@app.get("/resilient")
-async def resilient():
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        return await get_with_retries(client, "https://example.com/api/data")
-```
-
-In production, add:
-
-* exponential backoff
-* jitter
-* retry only for safe/idempotent cases
-* circuit breaker if failures persist
-
----
-
-## 29. Parallel third-party requests
-
-```python
-import asyncio
-import httpx
-from fastapi import FastAPI
-
-app = FastAPI()
-
-@app.get("/dashboard")
-async def dashboard():
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        users_task = client.get("https://example.com/users")
-        orders_task = client.get("https://example.com/orders")
-        inventory_task = client.get("https://example.com/inventory")
-
-        users_resp, orders_resp, inventory_resp = await asyncio.gather(
-            users_task,
-            orders_task,
-            inventory_task,
-        )
-
-        users_resp.raise_for_status()
-        orders_resp.raise_for_status()
-        inventory_resp.raise_for_status()
-
-        return {
-            "users": users_resp.json(),
-            "orders": orders_resp.json(),
-            "inventory": inventory_resp.json(),
-        }
-```
-
-Great interview talking point: parallelizing I/O-bound upstream calls to reduce total latency.
-
----
-
-## 30. Service class for external APIs
-
-```python
+import random
 import httpx
 
-class BillingService:
-    def __init__(self, client: httpx.AsyncClient, base_url: str):
-        self.client = client
+class BillingClient:
+    def __init__(self, http: httpx.AsyncClient, base_url: str, api_key: str):
+        self.http = http
         self.base_url = base_url.rstrip("/")
+        self.headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
+
+    async def _request(self, method: str, path: str, *, retries: int = 0, **kwargs) -> dict:
+        headers = {**self.headers, **kwargs.pop("headers", {})}
+        for attempt in range(retries + 1):
+            try:
+                resp = await self.http.request(
+                    method, f"{self.base_url}{path}", headers=headers, **kwargs
+                )
+                if resp.status_code >= 500 and attempt < retries:
+                    raise httpx.HTTPStatusError("server error", request=resp.request, response=resp)
+                resp.raise_for_status()
+                return resp.json()
+            except httpx.TimeoutException as exc:
+                if attempt == retries:
+                    raise UpstreamError("billing", "timed out", status_code=504) from exc
+            except httpx.HTTPStatusError as exc:
+                code = exc.response.status_code
+                if code < 500 or attempt == retries:      # 4xx: our fault, don't retry
+                    raise UpstreamError("billing", f"upstream returned {code}") from exc
+            except httpx.RequestError as exc:             # DNS, connection refused, ...
+                if attempt == retries:
+                    raise UpstreamError("billing", "unreachable") from exc
+            # exponential backoff with full jitter: 0..(0.2 * 2^attempt) seconds
+            await asyncio.sleep(random.uniform(0, 0.2 * 2**attempt))
+        raise AssertionError("unreachable")
 
     async def get_invoice(self, invoice_id: str) -> dict:
-        response = await self.client.get(f"{self.base_url}/invoices/{invoice_id}")
-        response.raise_for_status()
-        return response.json()
+        return await self._request("GET", f"/invoices/{invoice_id}", retries=2)   # idempotent
+
+    async def create_charge(self, amount_cents: int, idempotency_key: str) -> dict:
+        # POST is not idempotent: no retries unless the API supports idempotency keys
+        return await self._request(
+            "POST", "/charges",
+            json={"amount": amount_cents},
+            headers={"Idempotency-Key": idempotency_key},
+        )
 ```
+
+(`UpstreamError` and its handler are in §7.)
 
 ```python
-from fastapi import Depends, FastAPI, Request
+def get_billing(http: HttpDep, settings: SettingsDep) -> BillingClient:
+    return BillingClient(http, settings.billing_api_url, settings.billing_api_key)
 
-app = FastAPI()
-
-def get_billing_service(request: Request) -> BillingService:
-    client: httpx.AsyncClient = request.app.state.http_client
-    return BillingService(client=client, base_url="https://example.com/api")
+BillingDep = Annotated[BillingClient, Depends(get_billing)]
 
 @app.get("/invoices/{invoice_id}")
-async def get_invoice(
-    invoice_id: str,
-    billing_service: BillingService = Depends(get_billing_service),
-):
-    return await billing_service.get_invoice(invoice_id)
+async def get_invoice(invoice_id: str, billing: BillingDep):
+    return await billing.get_invoice(invoice_id)
 ```
 
-This is the cleanest pattern when you want interviewers to see layered design.
+### Parallel calls
+
+```python
+@app.get("/dashboard")
+async def dashboard(http: HttpDep):
+    users, orders = await asyncio.gather(
+        http.get("https://example.com/users"),
+        http.get("https://example.com/orders"),
+    )
+    for r in (users, orders):
+        r.raise_for_status()
+    return {"users": users.json(), "orders": orders.json()}
+```
+
+Latency becomes `max(calls)` instead of `sum(calls)`. Use `return_exceptions=True` for partial
+results, `asyncio.Semaphore` to cap concurrency, and `asyncio.timeout(...)` for an overall deadline.
+
+Production extras: circuit breaker, structured logs + tracing with the request ID propagated
+downstream, metrics on upstream latency and error rates, caching for slow read-heavy endpoints.
 
 ---
 
-# A realistic production-style example
-
-This combines:
-
-* FastAPI
-* shared async client
-* dependency injection
-* upstream call
-* timeout/error mapping
+## 16. Testing
 
 ```python
+# pip install pytest httpx
+from fastapi.testclient import TestClient
+from app.main import app, get_billing
+
+class FakeBilling:
+    async def get_invoice(self, invoice_id: str) -> dict:
+        return {"id": invoice_id, "amount": 100}
+
+def test_get_invoice():
+    app.dependency_overrides[get_billing] = lambda: FakeBilling()   # swap the dependency
+    try:
+        with TestClient(app) as client:                             # `with` runs lifespan
+            resp = client.get("/invoices/inv_1")
+        assert resp.status_code == 200
+        assert resp.json() == {"id": "inv_1", "amount": 100}
+    finally:
+        app.dependency_overrides.clear()
+
+def test_validation_error():
+    with TestClient(app) as client:
+        assert client.get("/config/staging/items/1").status_code == 422
+```
+
+For the upstream HTTP layer itself, mock with `respx` or `httpx.MockTransport`:
+
+```python
+transport = httpx.MockTransport(lambda req: httpx.Response(503))
+client = BillingClient(httpx.AsyncClient(transport=transport), "https://billing", "key")
+```
+
+Note: recent Starlette releases print a deprecation warning about the `httpx` backend of
+`TestClient`; follow the install hint in the warning.
+
+---
+
+## 17. Putting it together
+
+A complete, runnable app (`uvicorn main:app --reload`, then open `/docs`):
+
+```python
+import asyncio
 from contextlib import asynccontextmanager
+from typing import Annotated
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import JSONResponse
+
+
+class UpstreamError(Exception):
+    def __init__(self, service: str, message: str, status_code: int = 502):
+        self.service, self.message, self.status_code = service, message, status_code
+
 
 class UserService:
-    def __init__(self, client: httpx.AsyncClient):
-        self.client = client
+    BASE_URL = "https://jsonplaceholder.typicode.com"
 
-    async def fetch_user(self, user_id: str) -> dict:
+    def __init__(self, http: httpx.AsyncClient):
+        self.http = http
+
+    async def get_user(self, user_id: int) -> dict:
         try:
-            response = await self.client.get(f"https://jsonplaceholder.typicode.com/users/{user_id}")
-            response.raise_for_status()
-            return response.json()
+            resp = await self.http.get(f"{self.BASE_URL}/users/{user_id}")
+            resp.raise_for_status()
+            return resp.json()
         except httpx.TimeoutException as exc:
-            raise HTTPException(status_code=504, detail="User service timeout") from exc
+            raise UpstreamError("users", "timed out", 504) from exc
         except httpx.HTTPStatusError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"User service error: {exc.response.status_code}",
-            ) from exc
+            code = exc.response.status_code
+            raise UpstreamError("users", f"returned {code}", 404 if code == 404 else 502) from exc
         except httpx.RequestError as exc:
-            raise HTTPException(status_code=502, detail="User service unavailable") from exc
+            raise UpstreamError("users", "unreachable") from exc
+
+    async def get_users(self, ids: list[int]) -> list[dict]:
+        return list(await asyncio.gather(*(self.get_user(i) for i in ids)))
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.http_client = httpx.AsyncClient(
-        timeout=httpx.Timeout(5.0, connect=1.0)
-    )
+    app.state.http = httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=2.0))
     yield
-    await app.state.http_client.aclose()
+    await app.state.http.aclose()
+
 
 app = FastAPI(lifespan=lifespan)
 
+
+@app.exception_handler(UpstreamError)
+async def upstream_error_handler(request: Request, exc: UpstreamError):
+    return JSONResponse(status_code=exc.status_code,
+                        content={"service": exc.service, "message": exc.message})
+
+
 def get_user_service(request: Request) -> UserService:
-    return UserService(request.app.state.http_client)
+    return UserService(request.app.state.http)
+
+UserServiceDep = Annotated[UserService, Depends(get_user_service)]
+
 
 @app.get("/users/{user_id}")
-async def get_user(user_id: str, user_service: UserService = Depends(get_user_service)):
-    return await user_service.fetch_user(user_id)
+async def get_user(user_id: int, svc: UserServiceDep):
+    return await svc.get_user(user_id)
+
+
+@app.get("/users")
+async def get_users(svc: UserServiceDep, ids: str = "1,2,3"):
+    return await svc.get_users([int(i) for i in ids.split(",")])
 ```
 
 ---
 
-# What senior engineers usually say in interviews
+## 18. Talking points + cheat sheet
 
-When they ask about FastAPI + third-party requests, strong talking points are:
+**If you only memorize 10 things**
+1. Pydantic request/response models + `response_model`
+2. `Depends` / `Annotated` aliases, `yield` dependencies
+3. `APIRouter` + thin routers / service layer
+4. `HTTPException` + custom exception handlers
+5. `async def` vs `def` — never block the event loop
+6. DB session per request via a dependency
+7. Lifespan for shared clients
+8. `httpx.AsyncClient` with timeouts, error mapping (502/504)
+9. `asyncio.gather` for parallel upstream calls
+10. `TestClient` + `dependency_overrides`
 
-* Use `httpx.AsyncClient`, not blocking `requests`, inside async handlers.
-* Reuse a shared client through app lifespan for connection pooling.
-* Always set explicit timeouts.
-* Separate transport concerns from route handlers with service classes.
-* Map upstream failures to appropriate API errors like `502` or `504`.
-* Use retries carefully, mainly for idempotent operations.
-* Use `asyncio.gather()` for independent parallel upstream calls.
-* For production, add observability: structured logs, tracing, metrics, request IDs.
-
----
-
-# The 10 snippets I’d memorize first
-
-If you only memorize a smaller set, make it these:
-
-1. request/response models
-2. `Depends(...)`
-3. `APIRouter`
-4. `HTTPException`
-5. middleware
-6. DB session dependency
-7. lifespan/shared clients
-8. `httpx.AsyncClient` third-party calls
-9. timeout + upstream error mapping
-10. parallel requests with `asyncio.gather()`
-
----
-
-# Tiny cheat sheet
+**Scaling / production answers**
+- Run with `uvicorn` workers or `gunicorn -k uvicorn.workers.UvicornWorker`; one event loop per worker.
+- State in memory (caches, rate limits) is per-worker → move to Redis.
+- Health checks: `/healthz` (process alive) vs `/readyz` (dependencies reachable).
+- Observability: structured logs, request IDs, OpenTelemetry tracing, Prometheus metrics.
+- Security: secrets from env, CORS allowlist, input validation (free with Pydantic), auth via dependencies.
 
 ```python
-# async route
-@app.get("/x")
-async def route():
-    ...
+@app.get("/x")                                    # route
+async def route(): ...
 
-# dependency
-def get_service(): ...
-@app.get("/x")
-async def route(service = Depends(get_service)):
-    ...
+Dep = Annotated[Service, Depends(get_service)]    # dependency alias
+async def route(svc: Dep): ...
 
-# upstream call
-async with httpx.AsyncClient(timeout=5.0) as client:
-    resp = await client.get("https://example.com")
-    resp.raise_for_status()
+raise HTTPException(404, "Not found")             # error
 
-# shared client
-app.state.http_client = httpx.AsyncClient(...)
+app = FastAPI(lifespan=lifespan)                  # startup/shutdown
 
-# error
-raise HTTPException(status_code=404, detail="Not found")
+resp = await client.get(url); resp.raise_for_status()   # upstream call
+
+a, b = await asyncio.gather(f(), g())             # parallel I/O
+
+app.dependency_overrides[get_service] = lambda: Fake()  # testing
 ```
-
-I can turn this into a **single interview-ready FastAPI starter template** next — with folders like `routers/`, `services/`, `schemas/`, `dependencies/`, and `main.py`.
