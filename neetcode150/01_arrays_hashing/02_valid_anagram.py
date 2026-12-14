@@ -20,9 +20,21 @@ Target complexity: O(n) time, O(1) space (26-letter alphabet)
 Hint: Two strings are anagrams exactly when their character counts match.
 """
 
+# if not same length return 
+# sort both t and s then compare
+
 
 def is_anagram(s: str, t: str) -> bool:
-    pass
+    s_dict = {}
+    t_dict = {}
+
+    for i in s:
+        s_dict[i] = s_dict.get(i, 0) + 1
+
+    for j in t:
+        t_dict[j] = t_dict.get(j, 0) + 1
+    
+    return s_dict == t_dict
 
 
 # ---------------------------------------------------------------- tests

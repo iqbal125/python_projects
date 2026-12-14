@@ -21,9 +21,36 @@ Target complexity: O(n) time, O(n) space
 Hint: For each number, which partner would complete the sum - and have you already seen it?
 """
 
+# brute force approach is nested for loop
+# need to save indices
+
+# trick is to save the difference as the key and index as the value
+
+# iterate over the nums, if not not in seen add the index and value to the seen dict 
+# we are doing first pass so 
+
+
+list1 = [2, 3, 4]
+target1 = 7
 
 def two_sum(nums: list[int], target: int) -> list[int]:
-    pass
+    seen = {}
+
+    for i, n in enumerate(nums):
+        diff = target - n
+
+        if diff in seen:
+            return [seen[diff], i]
+
+        else:
+            seen[n] = i
+
+        
+
+
+        
+        
+
 
 
 # ---------------------------------------------------------------- tests
