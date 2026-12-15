@@ -23,8 +23,26 @@ Hint: All anagrams share one canonical key - what could you compute from a word 
 """
 
 
+
+# init an empty dict
+# key is the sorted anagram, value is the list of words
+# at the end, iterate over items and save in new list
+
+
 def group_anagrams(strs: list[str]) -> list[list[str]]:
-    pass
+    anagram_groups = {}
+
+    for word in strs:
+        sorted_word = "".join(sorted(word))
+
+        if sorted_word not in anagram_groups:
+            anagram_groups[sorted_word] = []
+
+        anagram_groups[sorted_word].append(word)
+
+    return list(anagram_groups.values())
+    
+
 
 
 # ---------------------------------------------------------------- tests

@@ -21,9 +21,38 @@ Target complexity: O(n) time, O(n) space (beat O(n log n))
 Hint: A count can never exceed len(nums), so you can bucket values by their count.
 """
 
+# iterate over array 
+# build freq count 
+
+# iterate over the dict 
+# find the highest count of key 
+
+# iterate over the freq dict, do a compare on the k -1  index, if lower append to back if higher add to front 
+
 
 def top_k_frequent(nums: list[int], k: int) -> list[int]:
-    pass
+    freq = {}
+
+    for i in nums:
+        freq[i] = freq.get(i, 0) + 1
+    
+    freq_highest = sorted(freq.items(), key=lambda x: x[1], reverse=True)
+    print(freq_highest)
+
+    highest_count = []
+    j = 0
+
+    while j < k:
+        highest_count.append(freq_highest[j][0])
+        j += 1 
+    
+    return highest_count
+    
+
+
+    
+
+
 
 
 # ---------------------------------------------------------------- tests
@@ -35,6 +64,7 @@ def run_tests() -> bool:
         (([-1, -1, 2], 1), [-1]),
         (([3, 0, 1, 0], 1), [0]),
         (([5, 3, 1, 1, 1, 3, 73, 1], 2), [1, 3]),
+        (([1, 1, 1, 2, 3, 3], 2), [1, 3]),
     ]
     passed = 0
     for args, expected in cases:

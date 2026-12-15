@@ -27,12 +27,61 @@ Hint: A plain delimiter breaks if it can appear in the data - what extra info co
 """
 
 
-def encode(strs: list[str]) -> str:
-    pass
+# simple delimiter will fail because input can be a delimiter 
+# use delimiter and the len of the word 
 
+
+def encode(strs: list[str]) -> str:
+    print(strs)
+    built_str = ""
+
+    for i in strs:
+        len_of_word = len(i)
+        delimited_word = f"{len_of_word}#{i}"
+
+        built_str += delimited_word
+    
+    return built_str
+
+# init 2 pointers, both at 0
+# i points at the len of the word 
+# j is moved until it finds a # 
+# when it finds it j + 1 is the start of the string and i is the end found with the len of the number its on 
+# slice the word and add to arr 
+# i, is set to the end of the word using the len, and so is j 
+# j is moved and continues 
 
 def decode(s: str) -> list[str]:
-    pass
+    print(s)
+
+    list_words = []
+    i = 0
+    j = i
+    counter = 0
+
+    while i < len(s) and counter < 30:
+        counter += 1
+
+        if s[j] == "#":
+            word_start_index = j + 1
+            len_of_word = int(s[i:j])
+            word_end_index = word_start_index + len_of_word
+
+            str1 = s[word_start_index:word_end_index]
+            print(str1)
+            list_words.append(str1)
+            i = word_end_index
+            j = i
+        else:
+            j += 1
+            
+    
+    return list_words
+        
+
+
+        
+
 
 
 # ---------------------------------------------------------------- tests
@@ -45,6 +94,7 @@ def run_tests() -> bool:
         ["", ""],
         ["#", "4#ab", "12#", "a#b#c", "##"],
         ["123", "0", " ", "caf\u00e9", "line\nbreak"],
+        [ "lineexbreak"],
     ]
     passed = 0
     for strs in cases:
